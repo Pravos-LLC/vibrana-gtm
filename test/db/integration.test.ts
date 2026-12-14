@@ -90,7 +90,9 @@ test("two overlapping accepts of one report change apply it once; a swap moves b
   mock = installFetchMock([DB]);
   const { decideAction } = await import("../../lib/reports/actions.ts");
   const { FIXTURE_REPORT } = await import("../support/seed.ts");
-  const later = new Date(Date.now() + 9 * 86400_000).toISOString().slice(0, 10);
+  const weekday = new Date(Date.now() + 9 * 86400_000);
+  while ([0, 6].includes(weekday.getUTCDay())) weekday.setUTCDate(weekday.getUTCDate() + 1);
+  const later = weekday.toISOString().slice(0, 10);
   const { data: idea } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "new_story", change: { date: later, title: "Race test", pillar: "build", format: "text", channels: ["linkedin"] }, proposal: "Race" }).select("id").single();
   const results = await Promise.allSettled([decideAction(db, idea!.id, "accept", "a@test"), decideAction(db, idea!.id, "accept", "b@test")]);
   assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
@@ -106,13 +108,19 @@ test("two overlapping accepts of one report change apply it once; a swap moves b
   ]);
   const before = Object.fromEntries(((await db.from("gtm_content_items").select("id,date,time").in("id", ["fx-upcoming-idea", "fx-later"])).data ?? []).map((r) => [r.id, r]));
   const { data: swap } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "swap", item_id: "fx-upcoming-idea", other_item_id: "fx-later", proposal: "Swap" }).select("id").single();
-  await decideAction(db, swap!.id, "accept", "a@test");
+  await assert.rejects(decideAction(db, swap!.id, "accept", "a@test"), /both slots/);
+  assert.equal((await db.from("gtm_report_actions").select("status").eq("id", swap!.id).single()).data!.status, "proposed");
+  // Keep the underlying atomic RPC contract covered separately from the report's stricter gate.
+  const rpc = await db.rpc("gtm_swap_slots", { p_a: "fx-upcoming-idea", p_b: "fx-later" });
+  assert.ifError(rpc.error);
+  assert.equal(rpc.data.length, 2);
   const after = Object.fromEntries(((await db.from("gtm_content_items").select("id,date,time").in("id", ["fx-upcoming-idea", "fx-later"])).data ?? []).map((r) => [r.id, r]));
   assert.deepEqual([after["fx-upcoming-idea"].date, after["fx-later"].date], [before["fx-later"].date, before["fx-upcoming-idea"].date]);
 
   // A swap with a published item fails as a whole: the action is released and nothing moved.
   const { data: bad } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "swap", item_id: "fx-upcoming-idea", other_item_id: "fx-published", proposal: "Bad swap" }).select("id").single();
-  await assert.rejects(decideAction(db, bad!.id, "accept", "a@test"), /published/);
+  await assert.rejects(decideAction(db, bad!.id, "accept", "a@test"), /both slots/);
+  assert.ok((await db.rpc("gtm_swap_slots", { p_a: "fx-upcoming-idea", p_b: "fx-published" })).error);
   assert.equal((await db.from("gtm_report_actions").select("status").eq("id", bad!.id).single()).data!.status, "proposed");
   assert.equal((await db.from("gtm_content_items").select("date").eq("id", "fx-upcoming-idea").single()).data!.date, after["fx-upcoming-idea"].date);
 });

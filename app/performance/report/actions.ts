@@ -10,7 +10,7 @@ export type DecideResult = { ok: true; status: string; decided_by: string | null
 /**
  * Accept or dismiss one change a weekly report proposed. Owner only (the gtm_owner claim, checked here);
  * the write uses the service client because the browser role cannot write gtm_* tables. Accepting edits the
- * calendar row (a date, a slot swap, a format, or a new idea slot) and never approves or schedules a post.
+ * calendar row (a date, a format, or a new idea slot) and never approves or schedules a post.
  */
 export async function decideReportChange(id: string, decision: "accept" | "dismiss"): Promise<DecideResult> {
   const session = await sessionDb();

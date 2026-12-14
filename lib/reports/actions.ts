@@ -1,5 +1,5 @@
 // Accepting or dismissing a weekly report's proposed calendar change (VIB-418). Accepting edits
-// gtm_content_items only: a date, a slot swap, a format, or a new `idea` row. It never approves,
+// gtm_content_items only: a date, a format, or a new `idea` row. It never approves,
 // schedules or publishes, and it refuses to touch anything already handed to Zernio, so John's approval
 // gate and the scheduler stay exactly as they are.
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -22,10 +22,12 @@ type Slot = { id: string; date: string; time: string | null; format: string; sta
 async function editSlot(db: SupabaseClient, slot: Slot, patch: { date?: string; format?: string }) {
   const problems = validateRow({ id: slot.id, ...patch });
   if (problems.length) throw new Error(problems.join("; "));
-  const updated = must(await db.from("gtm_content_items").update({
+  let query = db.from("gtm_content_items").update({
     ...patch, ...(patch.date ? { week: weekOfDate(patch.date) } : {}), updated_at: new Date().toISOString(),
   }).eq("id", slot.id).eq("status", slot.status).eq("date", slot.date).eq("format", slot.format)
-    .is("zernio_post_id", null).select("id"), "edit calendar item");
+    .is("zernio_post_id", null);
+  query = slot.time == null ? query.is("time", null) : query.eq("time", slot.time);
+  const updated = must(await query.select("id"), "edit calendar item");
   if (updated?.length !== 1) throw new Error("The slot changed during review. Refresh the calendar.");
 }
 
@@ -35,6 +37,10 @@ const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]
 export async function applyAction(db: SupabaseClient, a: ActionRow, today = localDate(new Date())) {
   const ids = [a.item_id, a.other_item_id].filter(Boolean) as string[];
   const rows = ids.length ? must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels").in("id", ids), "items") as Slot[] : [];
+  if (a.type === "new_story" && a.change.date) {
+    rows.push(...must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels")
+      .eq("date", a.change.date), "check proposed day") as Slot[]);
+  }
   const items = new Map(rows.map((slot) => [slot.id, slot]));
   const reason = blockedReason(a, items, today);
   if (reason) throw new Error(reason);
@@ -47,13 +53,8 @@ export async function applyAction(db: SupabaseClient, a: ActionRow, today = loca
       return { before: [{ id: s.id, date: s.date }], after: [{ id: s.id, date }] };
     }
     case "swap":
-    case "replace": {
-      const s = get(a.item_id);
-      const o = get(a.other_item_id);
-      // One statement in the database (gtm_swap_slots): both items trade date and time, or neither moves.
-      must(await db.rpc("gtm_swap_slots", { p_a: s.id, p_b: o.id }), "swap slots");
-      return { before: [{ id: s.id, date: s.date, time: s.time }, { id: o.id, date: o.date, time: o.time }], after: [{ id: s.id, date: o.date, time: o.time }, { id: o.id, date: s.date, time: s.time }] };
-    }
+    case "replace":
+      throw new Error("Review both slots directly in the calendar.");
     case "change_format": {
       const s = get(a.item_id);
       await editSlot(db, s, { format: a.change.format! });

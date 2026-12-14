@@ -328,22 +328,20 @@ test("accept refuses an item already handed to Zernio, and a date in the past", 
   await assert.rejects(applyAction(adminDb(), { ...ACTION, type: "move", change: { date: "2030-10-01" } } as never, "2030-10-11"), /not a future date/);
 });
 
-test("accept a swap goes through the atomic gtm_swap_slots RPC; a new_story adds an idea slot", async () => {
+test("report swaps require calendar review and a new_story adds only an idea slot", async () => {
   const m = use([
     { method: "GET", url: REST + "gtm_content_items?select=id%2Cdate", json: [
       { id: "a", date: "2030-10-14", time: "08:30", format: "video", status: "drafted", zernio_post_id: null, title: "A", pillar: "proof", channels: ["linkedin"] },
       { id: "b", date: "2031-01-05", time: null, format: "video", status: "drafted", zernio_post_id: null, title: "B", pillar: "build", channels: ["linkedin"] },
     ] },
-    { method: "POST", url: REST + "rpc/gtm_swap_slots", json: [] },
     { method: "GET", url: REST + "gtm_content_items?select=id&id=like", json: [{ id: "idea-grid-strain" }] },
     { method: "POST", url: REST + "gtm_content_items", status: 201 },
   ]);
-  const swapped = await applyAction(adminDb(), { ...ACTION, item_id: "a", other_item_id: "b", type: "swap", change: {} } as never, "2030-10-11");
-  assert.deepEqual(swapped!.after, [{ id: "a", date: "2031-01-05", time: null }, { id: "b", date: "2030-10-14", time: "08:30" }]);
-  const rpc = m.calls.find((c) => c.url.endsWith("/rpc/gtm_swap_slots"))!;
-  assert.deepEqual(body(rpc.body), { p_a: "a", p_b: "b" }, "one database call swaps both, or neither");
-  assert.ok(!m.calls.some((c) => c.method === "PATCH"), "no two-step update");
-  const added = await applyAction(adminDb(), { ...ACTION, item_id: null, type: "new_story", change: { date: "2030-10-20", title: "Grid strain", pillar: "perspective", format: "text", channels: ["linkedin"] } } as never, "2030-10-11");
+  for (const type of ["swap", "replace"]) {
+    await assert.rejects(applyAction(adminDb(), { ...ACTION, item_id: "a", other_item_id: "b", type, change: {} } as never, "2030-10-11"), /both slots/);
+  }
+  assert.ok(m.calls.every(c => c.method === "GET"), "no changes to either slot");
+  const added = await applyAction(adminDb(), { ...ACTION, item_id: null, type: "new_story", change: { date: "2030-10-21", title: "Grid strain", pillar: "perspective", format: "text", channels: ["linkedin"] } } as never, "2030-10-11");
   const insert = body(m.calls.find((c) => c.method === "POST" && c.url.includes("gtm_content_items"))!.body);
   assert.equal(insert.id, "idea-grid-strain-2", "an existing id is never overwritten");
   assert.equal(insert.status, "idea");
@@ -474,16 +472,28 @@ test("calendar proposals exclude locked or unexecutable changes but keep a separ
   assert.deepEqual(report.actions.map(a => a.type), ["new_story", "change_format"]);
 });
 
-test("a scheduler claim racing a calendar edit leaves the proposal open", async () => {
+for (const time of [null, "08:30"]) test(`a scheduler claim racing an edit at ${time} leaves it open`, async () => {
   const m = use([
     { method: "PATCH", url: REST + "gtm_report_actions", json: [MOVE] },
-    { method: "GET", url: REST + "gtm_content_items", json: [APPROVED_ITEM] },
+    { method: "GET", url: REST + "gtm_content_items", json: [{ ...APPROVED_ITEM, time }] },
     { method: "PATCH", url: REST + "gtm_content_items", json: [] },
   ]);
   await assert.rejects(decideAction(adminDb(), "act-1", "accept", "editor@example.com"), /changed during review/);
   const patches = m.calls.filter(c => c.method === "PATCH");
   const where = new URL(patches[1].url).searchParams;
   assert.equal(where.get("zernio_post_id"), "is.null");
+  assert.equal(where.get("time"), time ? "eq." + time : "is.null");
   assert.equal(where.get("status"), "eq.approved");
   assert.equal(body(patches[2].body).status, "proposed");
+});
+
+test("new ideas respect channel occupancy, weekdays and horizon both in reports and at decision time", async () => {
+  const pack = buildPack(INPUTS(), WK, NOW);
+  const actions = ["2026-10-15", "2026-10-17", "2026-10-26", "2026-10-19", "2026-10-19"].map(new_date =>
+    action({ type: "new_story", item_id: null, new_title: "Test", new_channels: ["linkedin"], new_pillar: "proof", new_format: "text", new_date }));
+  const { report } = checkReport({ ...EMPTY, actions }, pack);
+  assert.deepEqual(report.actions.map(a => a.new_date), ["2026-10-19"]);
+  const m = use([{ method: "GET", url: REST + "gtm_content_items", json: [{ ...APPROVED_ITEM, date: "2026-10-19" }] }]);
+  await assert.rejects(applyAction(adminDb(), { ...ACTION, ...actionRows("r1", report)[0] } as never, WK.today), /already has a slot/);
+  assert.equal(m.calls.length, 1);
 });

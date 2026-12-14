@@ -99,7 +99,7 @@ function SlotDiff({ a, items }: { a: ActionRow; items: Map<string, Slot> }) {
   if (a.type === "move" && s && a.change.date) return <>{row("date", `${s.title}, ${when(s)}`, `${s.title}, ${day(a.change.date)}${s.time ? ` ${s.time}` : ""}`)}</>;
   if ((a.type === "swap" || a.type === "replace") && s && o) return <>{row("slot", `${s.title}, ${when(s)}`, `${s.title}, ${when(o)}`)}{row("slot", `${o.title}, ${when(o)}`, `${o.title}, ${when(s)}`)}</>;
   if (a.type === "change_format" && s) return <>{row("format", `${s.title} as ${s.format}`, `${s.title} as ${a.change.format}`)}</>;
-  if (a.type === "new_story") return <>{row("slot", "Empty", `${a.change.title}, ${a.change.date ? day(a.change.date) : ""} · ${a.change.pillar} · ${a.change.format} · ${(a.change.channels ?? []).join(", ")} · idea`)}</>;
+  if (a.type === "new_story") return <>{row("slot", "Proposed idea", `${a.change.title}, ${a.change.date ? day(a.change.date) : ""} · ${a.change.pillar} · ${a.change.format} · ${(a.change.channels ?? []).join(", ")} · idea`)}</>;
   return <p className="text-xs text-ink-3">The calendar item this change names no longer exists.</p>;
 }
 
@@ -179,10 +179,13 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
   const actions = (actionData ?? []) as ActionRow[];
   const ids = [...new Set(actions.flatMap((a) => [a.item_id, a.other_item_id]).filter(Boolean))] as string[];
   const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id").in("id", ids) : { data: [] };
-  const items = new Map(((slotData ?? []) as Slot[]).map((s) => [s.id, s]));
+  const dates = actions.flatMap(a => a.type === "new_story" && a.change.date ? [a.change.date] : []);
+  const days = dates.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id").in("date", dates) : null;
+  const items = new Map([...(slotData ?? []), ...(days?.data ?? [])].map((s: Slot) => [s.id, s]));
   const today = localDate(new Date());
-  const blocked = (a: ActionRow) => blockedReason(a, items, today);
-  const open = actions.filter((a) => a.status === "proposed" && !blocked(a)).length;
+  const blocked = (a: ActionRow) => a.type === "new_story" && days?.error ? "Could not verify the proposed day." : blockedReason(a, items, today);
+  const open = actions.filter((a) => a.status === "proposed").length;
+  const unavailable = actions.filter(a => a.status === "proposed" && blocked(a)).length;
   const dropped = rep.guard?.dropped?.length ?? 0;
 
   return (
@@ -195,7 +198,7 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
           <p className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-3">
             <span className="inline-flex items-center gap-1"><Clock3 className="size-3.5" aria-hidden />Written {rep.finished_at ? new Date(rep.finished_at).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }) : ""} by {rep.model}</span>
             <span>Every number checked against the cockpit's data{dropped ? `; ${dropped} unsupported ${dropped === 1 ? "claim" : "claims"} removed` : ""}.</span>
-            {open > 0 && <a href="#changes" className="font-medium text-blue-strong">{open} {open === 1 ? "change" : "changes"} to decide</a>}
+            {open > 0 && <a href="#changes" className="font-medium text-blue-strong">{open} {open === 1 ? "change" : "changes"} to decide{unavailable > 0 && ` (${unavailable} dismissal only)`}</a>}
           </p>
 
           <div className="mt-10">
