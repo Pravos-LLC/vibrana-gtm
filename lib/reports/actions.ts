@@ -3,7 +3,8 @@
 // schedules or publishes, and it refuses to touch anything already handed to Zernio, so John's approval
 // gate and the scheduler stay exactly as they are.
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { updateItemDb } from "../calendar-db";
+import { validateRow } from "../calendar-db";
+import { blockedReason } from "./eligibility";
 import { weekOfDate } from "../calendar";
 import { must } from "../db";
 import type { ActionType } from "./guard";
@@ -17,14 +18,15 @@ export type ActionRow = {
 };
 type Slot = { id: string; date: string; time: string | null; format: string; status: string; zernio_post_id: string | null; title: string; pillar: string; channels: string[] };
 
-/** Statuses a report may still move around: nothing scheduled, published, failed or skipped. */
-const MOVABLE = new Set(["idea", "drafted", "approved"]);
-
-function assertMovable(slot: Slot | undefined, id: string | null): asserts slot is Slot {
-  if (!slot) throw new Error(`calendar item ${id} no longer exists`);
-  if (!MOVABLE.has(slot.status) || slot.zernio_post_id) {
-    throw new Error(`${slot.id} is ${slot.status}${slot.zernio_post_id ? " and already in Zernio" : ""}; change it in Zernio or the calendar instead`);
-  }
+// Recheck the editable state in the write itself. A scheduler can claim a slot after the read.
+async function editSlot(db: SupabaseClient, slot: Slot, patch: { date?: string; format?: string }) {
+  const problems = validateRow({ id: slot.id, ...patch });
+  if (problems.length) throw new Error(problems.join("; "));
+  const updated = must(await db.from("gtm_content_items").update({
+    ...patch, ...(patch.date ? { week: weekOfDate(patch.date) } : {}), updated_at: new Date().toISOString(),
+  }).eq("id", slot.id).eq("status", slot.status).eq("date", slot.date).eq("format", slot.format)
+    .is("zernio_post_id", null).select("id"), "edit calendar item");
+  if (updated?.length !== 1) throw new Error("The slot changed during review. Refresh the calendar.");
 }
 
 const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "idea";
@@ -33,28 +35,28 @@ const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]
 export async function applyAction(db: SupabaseClient, a: ActionRow, today = localDate(new Date())) {
   const ids = [a.item_id, a.other_item_id].filter(Boolean) as string[];
   const rows = ids.length ? must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels").in("id", ids), "items") as Slot[] : [];
-  const get = (id: string | null) => rows.find((r) => r.id === id);
+  const items = new Map(rows.map((slot) => [slot.id, slot]));
+  const reason = blockedReason(a, items, today);
+  if (reason) throw new Error(reason);
+  const get = (id: string | null) => items.get(id!)!;
   const date = a.change.date;
-  if ((a.type === "move" || a.type === "new_story") && (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today)) throw new Error(`the new date ${date} is not a future date`);
   switch (a.type) {
     case "move": {
-      const s = get(a.item_id); assertMovable(s, a.item_id);
-      await updateItemDb(db, s.id, { date: date! });
+      const s = get(a.item_id);
+      await editSlot(db, s, { date: date! });
       return { before: [{ id: s.id, date: s.date }], after: [{ id: s.id, date }] };
     }
     case "swap":
     case "replace": {
-      const s = get(a.item_id); assertMovable(s, a.item_id);
-      const o = get(a.other_item_id); assertMovable(o, a.other_item_id);
+      const s = get(a.item_id);
+      const o = get(a.other_item_id);
       // One statement in the database (gtm_swap_slots): both items trade date and time, or neither moves.
       must(await db.rpc("gtm_swap_slots", { p_a: s.id, p_b: o.id }), "swap slots");
       return { before: [{ id: s.id, date: s.date, time: s.time }, { id: o.id, date: o.date, time: o.time }], after: [{ id: s.id, date: o.date, time: o.time }, { id: o.id, date: s.date, time: s.time }] };
     }
     case "change_format": {
-      const s = get(a.item_id); assertMovable(s, a.item_id);
-      // An approved item was approved as the format it is; changing that is a new draft, so it must not be approved.
-      if (s.status === "approved") throw new Error(`${s.id} is approved as a ${s.format}; change the format in the calendar so it goes back for approval`);
-      await updateItemDb(db, s.id, { format: a.change.format! });
+      const s = get(a.item_id);
+      await editSlot(db, s, { format: a.change.format! });
       return { before: [{ id: s.id, format: s.format }], after: [{ id: s.id, format: a.change.format }] };
     }
     case "new_story": {

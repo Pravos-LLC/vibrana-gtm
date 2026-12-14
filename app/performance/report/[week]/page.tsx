@@ -4,6 +4,8 @@ import { AlertTriangle, ArrowRight, CircleCheck, CircleDashed, Clock3 } from "lu
 import { Shell } from "@/components/shell";
 import { Eyebrow } from "@/components/brand";
 import { SocialMark } from "@/components/guide/social-mark";
+import { blockedReason } from "@/lib/reports/eligibility";
+import { localDate } from "@/lib/reports/week";
 import { ChangeDecision } from "@/components/reports/change-decision";
 import { Card } from "@/components/ui/card";
 import { sessionDb } from "@/lib/supabase/server";
@@ -19,7 +21,7 @@ type ReportRow = {
   headline: string | null; model: string | null; input: Pack; report: Report | null;
   guard: { dropped?: { section: string; reason: string }[]; cleaned?: unknown[] }; finished_at: string | null; errors: { error: string }[];
 };
-type Slot = { id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
+type Slot = { zernio_post_id: string | null; id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
 
 const day = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
 const UNIT: Record<string, string> = { impressions: "impressions", reach: "accounts reached", views: "views" };
@@ -176,9 +178,11 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
   const { data: actionData } = await db.from("gtm_report_actions").select("*").eq("report_id", rep.id).order("position");
   const actions = (actionData ?? []) as ActionRow[];
   const ids = [...new Set(actions.flatMap((a) => [a.item_id, a.other_item_id]).filter(Boolean))] as string[];
-  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels").in("id", ids) : { data: [] };
+  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id").in("id", ids) : { data: [] };
   const items = new Map(((slotData ?? []) as Slot[]).map((s) => [s.id, s]));
-  const open = actions.filter((a) => a.status === "proposed").length;
+  const today = localDate(new Date());
+  const blocked = (a: ActionRow) => blockedReason(a, items, today);
+  const open = actions.filter((a) => a.status === "proposed" && !blocked(a)).length;
   const dropped = rep.guard?.dropped?.length ?? 0;
 
   return (
@@ -276,7 +280,7 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
                     ))}
                     {a.rationale && <p className="mt-3 text-sm leading-relaxed text-ink-2">{a.rationale}</p>}
                     <EvidenceList ev={a.evidence} />
-                    <div className="mt-4"><ChangeDecision id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
+                    <div className="mt-4"><ChangeDecision blocked={blocked(a)} id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
                   </Card>
                 ))}
               </div>

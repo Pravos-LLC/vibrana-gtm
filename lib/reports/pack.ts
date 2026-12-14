@@ -85,7 +85,7 @@ export type ChannelWeek = {
   zernio?: { week: ZernioWeek; prev: ZernioWeek | null };
 };
 export type MedianCell = { platform: string; key: string; n: number; thin: boolean; rate: number | null; engagements: number | null; leading: number | null };
-export type SlotItem = Pick<ItemRow, "id" | "date" | "time" | "pillar" | "format" | "channels" | "status" | "title"> & { lens?: string | null };
+export type SlotItem = Pick<ItemRow, "id" | "date" | "time" | "pillar" | "format" | "channels" | "status" | "title"> & { lens?: string | null; provider_linked?: boolean };
 
 export type Pack = {
   version: 1;
@@ -240,7 +240,7 @@ export function buildPack(inp: PackInputs, wk: ReportWeek, now: Date): Pack {
     by_pillar: Object.fromEntries(PILLARS.map((p) => [p.slug, new Set(weekItems.filter((i) => i.pillar === p.slug).map(pieceOf)).size])),
     with_cta: new Set(weekItems.filter((i) => i.cta).map(pieceOf)).size,
   };
-  const slot = (i: ItemRow): SlotItem => ({ id: i.id, date: i.date, time: i.time, pillar: i.pillar, format: i.format, channels: i.channels, status: i.status, title: i.title, ...("lens" in i ? { lens: i.lens ?? null } : {}) });
+  const slot = (i: ItemRow): SlotItem => ({ provider_linked: i.zernio_post_id != null, id: i.id, date: i.date, time: i.time, pillar: i.pillar, format: i.format, channels: i.channels, status: i.status, title: i.title, ...("lens" in i ? { lens: i.lens ?? null } : {}) });
   const upcoming = inp.items.filter((i) => i.date >= wk.next.from && i.date <= wk.next.to && !["published", "skipped", "banked"].includes(i.status)).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)).map(slot);
   // The bank: pieces John set aside with no day (status banked, no seasons since 2026-11-02).
   const reserve = inp.items.filter((i) => i.status === "banked").sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)).slice(0, 20).map(slot);

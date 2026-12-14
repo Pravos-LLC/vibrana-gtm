@@ -27,10 +27,12 @@ Hard rules (a guard enforces them, and anything breaking them is deleted):
 - Absolute counts first, ratios second.
 
 Actions are proposals John accepts or dismisses; accepting one only edits the calendar. Allowed types:
+Use only upcoming slots with status idea, drafted or approved and provider_linked false. Scheduled and banked items are context only. Never move a past slot or propose its current date or format.
+When a useful change is blocked, propose a separate new_story on the next open weekday in the next two weeks for that channel. Leave the existing slot and reserve untouched. Keep it an idea requiring review.
 - move: item_id (from pack.upcoming) to new_date (YYYY-MM-DD, not before today).
-- swap: item_id and other_item_id (upcoming or reserve) trade dates.
-- replace: a reserve item (other_item_id) takes the slot of an upcoming item (item_id).
-- change_format: item_id gets new_format (text, image, carousel, document, video).
+- swap: item_id and other_item_id (both editable upcoming items) trade dates.
+- replace: two editable upcoming items exchange slots, with other_item_id taking the place of item_id.
+- change_format: only an idea or drafted item_id gets new_format (text, image, carousel, document, video).
 - new_story: an idea slot with new_title, new_pillar, new_format, new_channels (linkedin, instagram, youtube), new_date, and signal_id when it comes from a signal in pack.signals.
 Never propose approving, scheduling, publishing or deleting anything. At most five actions, the most useful first. Fewer is fine; none is fine when the data is too thin to justify a change. Unused fields are null (new_channels is an empty list).
 

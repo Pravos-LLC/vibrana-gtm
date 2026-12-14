@@ -179,7 +179,7 @@ test("guard: numbers must come from the pack; fabricated numbers, refs and ids a
     actions: [
       action({}),
       action({ item_id: "no-such-item" }),
-      action({ item_id: "wave-linkedin" }), // not upcoming-movable? it is upcoming, so it passes the guard; applying refuses later
+      action({ item_id: "wave-linkedin" }), // already scheduled
       action({ new_date: "2026-10-01" }),
       action({ type: "swap", other_item_id: "loop-linkedin" }),
       action({ type: "change_format", new_format: "hologram" }),
@@ -200,9 +200,9 @@ test("guard: numbers must come from the pack; fabricated numbers, refs and ids a
   assert.deepEqual(report.against_playbook, [], "no playbook tags in the pack, so nothing to grade");
   assert.deepEqual(report.pillars.map((p) => p.pillar), ["perspective"]);
   assert.deepEqual(report.actions.map((a) => [a.type, a.item_id, a.other_item_id]), [
-    ["move", "top-7-linkedin", null], ["move", "wave-linkedin", null], ["swap", "top-7-linkedin", "loop-linkedin"], ["new_story", null, null],
+    ["move", "top-7-linkedin", null], ["new_story", null, null],
   ]);
-  assert.equal(report.actions[3].signal_id, "sig-1");
+  assert.equal(report.actions[1].signal_id, "sig-1");
   const reasons = dropped.map((d) => `${d.section}: ${d.reason}`).join("\n");
   for (const r of [/lede: unsupported numbers: 37/, /went_out: unknown post ref P99/, /did_well: unsupported numbers: 1,200/, /did_well: no evidence that matches/,
     /P3 is still maturing/, /patterns: unsupported numbers: 50/, /against_playbook: no playbook tags/, /pillars: a verdict needs evidence/, /unknown pillar memes/,
@@ -286,7 +286,7 @@ test("accept claims the change first, then moves the date (and week); nothing is
   const m = use([
     { method: "PATCH", url: REST + "gtm_report_actions", json: [MOVE] },
     { method: "GET", url: REST + "gtm_content_items", json: [APPROVED_ITEM] },
-    { method: "PATCH", url: REST + "gtm_content_items", status: 204 },
+    { method: "PATCH", url: REST + "gtm_content_items", json: [{ id: APPROVED_ITEM.id }] },
   ]);
   const r = await decideAction(adminDb(), "act-1", "accept", "user-f538cb95fc21@example.com");
   assert.equal(r.status, "accepted");
@@ -452,4 +452,38 @@ test("candidates --week N is ISO week N of this year; a date is its Monday", asy
   assert.equal(await resolveCandidateWeek(null as never, "45", now), "2026-11-02");
   assert.equal(await resolveCandidateWeek(null as never, "2026-11-05", now), "2026-11-02");
   await assert.rejects(resolveCandidateWeek(null as never, "54", now), /ISO week/);
+});
+
+test("calendar proposals exclude locked or unexecutable changes but keep a separate idea", () => {
+  const input = INPUTS();
+  input.items.push(item({ id: "claimed", zernio_post_id: "pending" }), item({ id: "approved", status: "approved" }));
+  const pack = buildPack(input, WK, NOW);
+  assert.equal(pack.upcoming.find(s => s.id === "claimed")?.provider_linked, true);
+  const { report, dropped } = checkReport({ ...EMPTY, actions: [
+    action({ type: "replace", item_id: "wave-linkedin", other_item_id: "loop-linkedin" }),
+    action({ type: "replace", item_id: null, other_item_id: "loop-linkedin" }),
+    action({ type: "swap", other_item_id: "wave-linkedin" }),
+    action({ type: "change_format", item_id: "approved", new_format: "video" }),
+    action({ type: "change_format", new_format: "document" }),
+    action({ item_id: "claimed" }), action({ new_date: "2026-11-31" }),
+    action({ new_date: "2026-10-14" }),
+    action({ type: "new_story", item_id: null, new_title: "New idea", new_channels: ["linkedin"], new_pillar: "proof", new_format: "text" }),
+    action({ type: "change_format", new_format: "text" }),
+  ] }, pack);
+  assert.equal(dropped.filter(d => d.section === "actions").length, 8);
+  assert.deepEqual(report.actions.map(a => a.type), ["new_story", "change_format"]);
+});
+
+test("a scheduler claim racing a calendar edit leaves the proposal open", async () => {
+  const m = use([
+    { method: "PATCH", url: REST + "gtm_report_actions", json: [MOVE] },
+    { method: "GET", url: REST + "gtm_content_items", json: [APPROVED_ITEM] },
+    { method: "PATCH", url: REST + "gtm_content_items", json: [] },
+  ]);
+  await assert.rejects(decideAction(adminDb(), "act-1", "accept", "editor@example.com"), /changed during review/);
+  const patches = m.calls.filter(c => c.method === "PATCH");
+  const where = new URL(patches[1].url).searchParams;
+  assert.equal(where.get("zernio_post_id"), "is.null");
+  assert.equal(where.get("status"), "eq.approved");
+  assert.equal(body(patches[2].body).status, "proposed");
 });

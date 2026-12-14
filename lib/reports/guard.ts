@@ -7,6 +7,7 @@
 // - em and en dashes become commas or hyphens, and banned words (content/guide/voice.json) are struck out.
 // Proposed actions must be applicable: real upcoming or reserve items, a real date in range, a known
 // format, channel and pillar. They never approve, schedule or publish anything.
+import { blockedReason, calendarDate } from "./eligibility";
 import { findBritishSpellings } from "../copy-guard";
 import { VOICE } from "../guide/content";
 import { addDays, isoWeek } from "../week";
@@ -140,7 +141,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
   const refs = new Map(pack.posts.map((p) => [p.ref, p]));
   const pillars = new Set(pack.pillars.map((p) => p.slug));
   const upcoming = new Set(pack.upcoming.map((u) => u.id));
-  const reserve = new Set(pack.reserve.map((r) => r.id));
+  const slots = new Map(pack.upcoming.map((slot) => [slot.id, slot]));
   const signals = new Set(pack.signals.map((s) => s.id));
 
   // Prose names a post by what it is; a leftover ref ("P6") becomes its title and platform.
@@ -226,7 +227,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
     return [{ pillar: e.pillar, verdict: e.verdict, note, evidence }];
   });
 
-  const editable = (id: string | null) => !!id && (upcoming.has(id) || reserve.has(id));
+  const editable = (id: string | null) => !!id && upcoming.has(id);
   const lo = pack.week.today;
   const hi = addDays(pack.week.to, 63);
   const actions = (raw.actions ?? []).flatMap((a, i) => {
@@ -238,17 +239,17 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
     const evidence = goodEvidence(a.evidence);
     if (!evidence.length) return no("no evidence that matches the pack");
     const date = a.new_date && ISO.test(a.new_date) ? a.new_date : null;
-    const dateOk = !!date && date >= lo && date <= hi;
+    const dateOk = !!date && calendarDate(date) && date >= lo && date <= hi;
     switch (a.type) {
       case "move":
         if (!upcoming.has(a.item_id ?? "")) return no(`move needs an upcoming item id (got ${a.item_id})`);
         if (!dateOk) return no(`move needs a new date from ${lo} to ${hi} (got ${a.new_date})`);
         break;
       case "swap":
-        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("swap needs two different upcoming or reserve item ids");
+        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("swap needs two different upcoming item ids");
         break;
       case "replace":
-        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("replace needs an upcoming item and a reserve or upcoming replacement");
+        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("replace needs an upcoming item and another upcoming item");
         break;
       case "change_format":
         if (!upcoming.has(a.item_id ?? "")) return no(`change_format needs an upcoming item id (got ${a.item_id})`);
@@ -266,6 +267,8 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
       default:
         return no(`unknown action type ${a.type}`);
     }
+    const reason = blockedReason({ ...a, change: { date: date ?? undefined, format: a.new_format ?? undefined } }, slots, lo);
+    if (reason) return no(reason);
     return [{
       type: a.type, item_id: a.type === "new_story" ? null : a.item_id, other_item_id: a.type === "swap" || a.type === "replace" ? a.other_item_id : null,
       new_date: a.type === "move" || a.type === "new_story" ? date : null, new_format: a.type === "change_format" || a.type === "new_story" ? a.new_format : null,
