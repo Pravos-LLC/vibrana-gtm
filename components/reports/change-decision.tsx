@@ -9,7 +9,7 @@ const decidedLine = (status: string, by: string | null, at: string | null) =>
   `${status === "accepted" ? "Accepted" : "Dismissed"}${by ? ` by ${by.split("@")[0].replace(/^./, (c) => c.toUpperCase())}` : ""}${at ? `, ${new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : ""}`;
 
 /** Accept or Dismiss one proposed change; once decided it collapses to a line saying who and when. */
-export function ChangeDecision({ id, status, decidedBy, decidedAt, blocked }: { blocked?: string | null; id: string; status: string; decidedBy: string | null; decidedAt: string | null }) {
+export function ChangeDecision({ id, status, decidedBy, decidedAt, expected, blocked }: { expected: string | null; blocked?: string | null; id: string; status: string; decidedBy: string | null; decidedAt: string | null }) {
   const [pending, start] = useTransition();
   const [state, setState] = useState({ status, by: decidedBy, at: decidedAt, error: "" });
   if (state.status !== "proposed") {
@@ -21,7 +21,7 @@ export function ChangeDecision({ id, status, decidedBy, decidedAt, blocked }: { 
     );
   }
   const act = (decision: "accept" | "dismiss") => start(async () => {
-    const r = await decideReportChange(id, decision);
+    const r = await decideReportChange(id, decision, expected);
     setState(r.ok ? { status: r.status, by: r.decided_by, at: r.decided_at, error: "" } : { ...state, error: r.error });
   });
   return (

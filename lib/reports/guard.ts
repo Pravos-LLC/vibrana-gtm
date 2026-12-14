@@ -141,7 +141,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
   const refs = new Map(pack.posts.map((p) => [p.ref, p]));
   const pillars = new Set(pack.pillars.map((p) => p.slug));
   const upcoming = new Set(pack.upcoming.map((u) => u.id));
-  const slots = new Map(pack.upcoming.map((slot) => [slot.id, slot]));
+  const slots = new Map([...pack.upcoming, ...(pack.occupancy ?? [])].map((slot) => [slot.id, slot]));
   const signals = new Set(pack.signals.map((s) => s.id));
 
   // Prose names a post by what it is; a leftover ref ("P6") becomes its title and platform.
@@ -256,7 +256,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
       case "new_story":
         if (!a.new_title?.trim()) return no("new_story needs a working title");
         if (!pillars.has(a.new_pillar as never)) return no(`new_story needs a known pillar (got ${a.new_pillar})`);
-        if (!dateOk) return no(`new_story needs a date from ${lo} to ${hi} (got ${a.new_date})`);
+        if (!date || !calendarDate(date)) return no("new_story needs a valid date");
         if (!(SLOT_FORMATS as readonly string[]).includes(a.new_format ?? "")) return no(`unknown format ${a.new_format}`);
         if (!a.new_channels?.length || a.new_channels.some((c) => !SLOT_CHANNELS.includes(c))) return no(`new_story channels must be among ${SLOT_CHANNELS.join(", ")}`);
         if (a.signal_id && !signals.has(a.signal_id)) return no(`unknown signal ${a.signal_id}`);

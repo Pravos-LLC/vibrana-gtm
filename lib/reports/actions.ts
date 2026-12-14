@@ -4,7 +4,7 @@
 // gate and the scheduler stay exactly as they are.
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { validateRow } from "../calendar-db";
-import { blockedReason } from "./eligibility";
+import { blockedReason, calendarDate, reviewedSlot } from "./eligibility";
 import { weekOfDate } from "../calendar";
 import { must } from "../db";
 import type { ActionType } from "./guard";
@@ -16,7 +16,7 @@ export type ActionRow = {
   proposal: string; rationale: string; evidence: { fact: string; value: number }[];
   status: "proposed" | "accepted" | "dismissed"; applied: unknown; decided_by: string | null; decided_at: string | null;
 };
-type Slot = { id: string; date: string; time: string | null; format: string; status: string; zernio_post_id: string | null; title: string; pillar: string; channels: string[] };
+type Slot = { updated_at?: string; id: string; date: string; time: string | null; format: string; status: string; zernio_post_id: string | null; title: string; pillar: string; channels: string[] };
 
 // Recheck the editable state in the write itself. A scheduler can claim a slot after the read.
 async function editSlot(db: SupabaseClient, slot: Slot, patch: { date?: string; format?: string }) {
@@ -26,24 +26,27 @@ async function editSlot(db: SupabaseClient, slot: Slot, patch: { date?: string; 
     ...patch, ...(patch.date ? { week: weekOfDate(patch.date) } : {}), updated_at: new Date().toISOString(),
   }).eq("id", slot.id).eq("status", slot.status).eq("date", slot.date).eq("format", slot.format)
     .is("zernio_post_id", null);
+  if (slot.updated_at) query = query.eq("updated_at", slot.updated_at);
   query = slot.time == null ? query.is("time", null) : query.eq("time", slot.time);
   const updated = must(await query.select("id"), "edit calendar item");
   if (updated?.length !== 1) throw new Error("The slot changed during review. Refresh the calendar.");
 }
 
-const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "idea";
-
 /** Applies one accepted action. Returns the before and after of every row it touched. */
-export async function applyAction(db: SupabaseClient, a: ActionRow, today = localDate(new Date())) {
+export async function applyAction(db: SupabaseClient, a: ActionRow, today = localDate(new Date()), expected?: string | null) {
   const ids = [a.item_id, a.other_item_id].filter(Boolean) as string[];
-  const rows = ids.length ? must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels").in("id", ids), "items") as Slot[] : [];
-  if (a.type === "new_story" && a.change.date) {
-    rows.push(...must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels")
-      .eq("date", a.change.date), "check proposed day") as Slot[]);
+  const rows = ids.length ? must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels,updated_at").in("id", ids), "items") as Slot[] : [];
+  const day = a.change.date;
+  if (a.type === "new_story" && day && calendarDate(day)) {
+    // One snapshot for occupancy and previously allocated IDs, including moved or skipped rows.
+    rows.push(...must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels,updated_at")
+      .or(`date.eq.${day},id.like.idea-report-${day}-*`), "check proposed day") as Slot[]);
   }
   const items = new Map(rows.map((slot) => [slot.id, slot]));
   const reason = blockedReason(a, items, today);
   if (reason) throw new Error(reason);
+  if (a.type !== "new_story" && (!expected || reviewedSlot(items.get(a.item_id!)) !== expected))
+    throw new Error("The slot changed during review. Refresh the calendar.");
   const get = (id: string | null) => items.get(id!)!;
   const date = a.change.date;
   switch (a.type) {
@@ -61,15 +64,18 @@ export async function applyAction(db: SupabaseClient, a: ActionRow, today = loca
       return { before: [{ id: s.id, format: s.format }], after: [{ id: s.id, format: a.change.format }] };
     }
     case "new_story": {
-      const base = `idea-${slug(a.change.title ?? "idea")}`;
-      const taken = new Set(((await db.from("gtm_content_items").select("id").like("id", `${base}%`)).data ?? []).map((r: { id: string }) => r.id));
+      // Contenders with different titles pick the same first free primary key. Never retry
+      // a collision here. The loser must recheck the day on a fresh review.
+      const base = `idea-report-${date}-${a.change.channels![0]}`;
       let id = base;
-      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+      for (let n = 2; items.has(id); n++) id = `${base}-${n}`;
       const row = {
         id, date: date!, week: weekOfDate(date!), time: null, pillar: a.change.pillar!, title: a.change.title!, format: a.change.format!,
         channels: a.change.channels ?? [], status: "idea", urls: {}, updated_at: new Date().toISOString(),
       };
-      must(await db.from("gtm_content_items").insert(row), "insert idea slot");
+      const result = await db.from("gtm_content_items").insert(row);
+      if (result.error?.code === "23505") throw new Error("Another proposal claimed this date. Refresh the calendar.");
+      must(result, "insert idea slot");
       return { before: [], after: [{ id, date: row.date, status: "idea", title: row.title, pillar: row.pillar, format: row.format, channels: row.channels }] };
     }
   }
@@ -80,7 +86,7 @@ export async function applyAction(db: SupabaseClient, a: ActionRow, today = loca
  * two accepts that overlap (a double click, two tabs, a retried request) apply the change once: the second finds
  * nothing to claim. If applying fails, the claim is released back to `proposed` and the error is surfaced.
  */
-export async function decideAction(db: SupabaseClient, id: string, decision: "accept" | "dismiss", actor: string) {
+export async function decideAction(db: SupabaseClient, id: string, decision: "accept" | "dismiss", actor: string, expected?: string | null) {
   const claimed = must(await db.from("gtm_report_actions")
     .update({ status: decision === "accept" ? "accepted" : "dismissed", decided_by: actor, decided_at: new Date().toISOString() })
     .eq("id", id).eq("status", "proposed").select("*"), "claim action") as ActionRow[];
@@ -92,7 +98,7 @@ export async function decideAction(db: SupabaseClient, id: string, decision: "ac
   if (decision === "dismiss") return { id: a.id, status: a.status, decided_by: a.decided_by, decided_at: a.decided_at, applied: null };
   let applied: unknown;
   try {
-    applied = await applyAction(db, a);
+    applied = await applyAction(db, a, undefined, expected);
   } catch (e) {
     const release = await db.from("gtm_report_actions").update({ status: "proposed", decided_by: null, decided_at: null }).eq("id", id).eq("status", "accepted");
     const note = release.error ? ` (and the change could not be reopened: ${release.error.message})` : "";

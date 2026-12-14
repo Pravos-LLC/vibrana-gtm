@@ -17,6 +17,15 @@ export function calendarDate(value: string) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+export function proposedDates(actions: { type: string; status: string; change: {date?: string} }[]) {
+  return [...new Set(actions.flatMap(a => a.status === "proposed" && a.type === "new_story"
+    && a.change.date && calendarDate(a.change.date) ? [a.change.date] : []))];
+}
+
+export function reviewedSlot(s?: Slot & {time: string | null; updated_at?: string; title: string; pillar: string}) {
+  return s ? JSON.stringify([s.id, s.status, s.date, s.time, s.format, s.channels, s.title, s.pillar, s.updated_at]) : null;
+}
+
 /** One decision for the guard, the review screen (including old proposals) and the live write. */
 export function blockedReason(a: Proposal, items: ReadonlyMap<string, Slot>, today: string): string | null {
   const { date, format, channels } = a.change;
@@ -25,7 +34,8 @@ export function blockedReason(a: Proposal, items: ReadonlyMap<string, Slot>, tod
   if (a.type === "move" || a.type === "new_story") {
     if (!date || !calendarDate(date) || date <= today) return "The new date is not a future date.";
     if (a.type === "new_story") {
-      if (!channels?.length) return "Choose at least one channel.";
+      if (channels?.length !== 1 || !["linkedin", "instagram", "youtube"].includes(channels[0]))
+        return "Review one channel at a time in the calendar.";
       if (date > addDays(today, 14) || [0, 6].includes(new Date(date).getUTCDay()))
         return "Choose a weekday within the next two weeks.";
       for (const item of items.values()) {

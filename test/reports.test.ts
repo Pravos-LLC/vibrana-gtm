@@ -15,6 +15,7 @@ delete process.env.LATE_API_KEY;
 
 const { beforeDeadline, buildPack, leadingValue } = await import("../lib/reports/pack.ts");
 const { allowedNumbers, checkReport, cleanText, unsupportedNumbers } = await import("../lib/reports/guard.ts");
+const { reviewedSlot, proposedDates } = await import("../lib/reports/eligibility.ts");
 const { applyAction, decideAction } = await import("../lib/reports/actions.ts");
 const { actionRows, runWeeklyReport } = await import("../lib/reports/run.ts");
 const { reportHtml, reportSubject } = await import("../lib/reports/email.ts");
@@ -288,7 +289,7 @@ test("accept claims the change first, then moves the date (and week); nothing is
     { method: "GET", url: REST + "gtm_content_items", json: [APPROVED_ITEM] },
     { method: "PATCH", url: REST + "gtm_content_items", json: [{ id: APPROVED_ITEM.id }] },
   ]);
-  const r = await decideAction(adminDb(), "act-1", "accept", "user-f538cb95fc21@example.com");
+  const r = await decideAction(adminDb(), "act-1", "accept", "user-f538cb95fc21@example.com", reviewedSlot(APPROVED_ITEM));
   assert.equal(r.status, "accepted");
   const patches = m.calls.filter((c) => c.method === "PATCH");
   assert.deepEqual(patches.map((c) => new URL(c.url).pathname.split("/").at(-1)), ["gtm_report_actions", "gtm_content_items", "gtm_report_actions"], "claim, apply, record");
@@ -334,7 +335,6 @@ test("report swaps require calendar review and a new_story adds only an idea slo
       { id: "a", date: "2030-10-14", time: "08:30", format: "video", status: "drafted", zernio_post_id: null, title: "A", pillar: "proof", channels: ["linkedin"] },
       { id: "b", date: "2031-01-05", time: null, format: "video", status: "drafted", zernio_post_id: null, title: "B", pillar: "build", channels: ["linkedin"] },
     ] },
-    { method: "GET", url: REST + "gtm_content_items?select=id&id=like", json: [{ id: "idea-grid-strain" }] },
     { method: "POST", url: REST + "gtm_content_items", status: 201 },
   ]);
   for (const type of ["swap", "replace"]) {
@@ -343,7 +343,7 @@ test("report swaps require calendar review and a new_story adds only an idea slo
   assert.ok(m.calls.every(c => c.method === "GET"), "no changes to either slot");
   const added = await applyAction(adminDb(), { ...ACTION, item_id: null, type: "new_story", change: { date: "2030-10-21", title: "Grid strain", pillar: "perspective", format: "text", channels: ["linkedin"] } } as never, "2030-10-11");
   const insert = body(m.calls.find((c) => c.method === "POST" && c.url.includes("gtm_content_items"))!.body);
-  assert.equal(insert.id, "idea-grid-strain-2", "an existing id is never overwritten");
+  assert.equal(insert.id, "idea-report-2030-10-21-linkedin", "the primary key covers the date and channel");
   assert.equal(insert.status, "idea");
   assert.equal((added!.after[0] as { status?: string }).status, "idea");
 });
@@ -478,7 +478,7 @@ for (const time of [null, "08:30"]) test(`a scheduler claim racing an edit at ${
     { method: "GET", url: REST + "gtm_content_items", json: [{ ...APPROVED_ITEM, time }] },
     { method: "PATCH", url: REST + "gtm_content_items", json: [] },
   ]);
-  await assert.rejects(decideAction(adminDb(), "act-1", "accept", "editor@example.com"), /changed during review/);
+  await assert.rejects(decideAction(adminDb(), "act-1", "accept", "editor@example.com", reviewedSlot({...APPROVED_ITEM, time})), /changed during review/);
   const patches = m.calls.filter(c => c.method === "PATCH");
   const where = new URL(patches[1].url).searchParams;
   assert.equal(where.get("zernio_post_id"), "is.null");
@@ -496,4 +496,34 @@ test("new ideas respect channel occupancy, weekdays and horizon both in reports 
   const m = use([{ method: "GET", url: REST + "gtm_content_items", json: [{ ...APPROVED_ITEM, date: "2026-10-19" }] }]);
   await assert.rejects(applyAction(adminDb(), { ...ACTION, ...actionRows("r1", report)[0] } as never, WK.today), /already has a slot/);
   assert.equal(m.calls.length, 1);
+});
+
+test("dismissed and malformed proposals never poison a proposed date lookup", () => {
+  const dates = ["2026-11-31", "2026-11-29", "2026-11-28", "2026-11-28"];
+  assert.deepEqual(proposedDates(dates.map((date,i) => ({type: "new_story", change: {date}, status: i === 1 ? "dismissed" : "proposed"}))), ["2026-11-28"]);
+});
+
+for (const prior of [{status:"drafted"}, {date:"2030-10-15"}, {time:null}, {updated_at:"old"}]) {
+  test("accept releases a stale review after " + Object.keys(prior)[0] + " changes", async () => {
+    const m = use([
+      { method: "PATCH", url: REST + "gtm_report_actions", json: [MOVE] },
+      { method: "GET", url: REST + "gtm_content_items", json: [APPROVED_ITEM] },
+    ]);
+    await assert.rejects(decideAction(adminDb(), "act-1", "accept", "owner", reviewedSlot({...APPROVED_ITEM,...prior})), /changed during review/);
+    assert.equal(m.calls.some(c => c.method === "PATCH" && c.url.includes("gtm_content_items")), false);
+    assert.equal(body(m.calls.at(-1)!.body).status, "proposed");
+  });
+}
+
+test("the occupancy window follows today even outside the report's upcoming window", () => {
+  for (const [today, date] of [["2026-10-05","2026-10-06"],["2026-10-07","2026-10-08"],["2026-12-14","2026-12-15"]]) {
+    const input = INPUTS();
+    input.items.push(item({id:"other", date, status:"scheduled"}));
+    const pack = buildPack(input, {...WK,today}, NOW);
+    assert.ok(!pack.upcoming.some(s=>s.id === "other"));
+    const a = action({type:"new_story", item_id:null, new_title:"Test", new_channels:["linkedin"], new_pillar:"proof", new_format:"text", new_date:date});
+    const {report,dropped} = checkReport({...EMPTY,actions:[a]}, pack);
+    assert.equal(report.actions.length,0);
+    assert.match(JSON.stringify(dropped), /already has a slot/);
+  }
 });

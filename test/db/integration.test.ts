@@ -94,9 +94,11 @@ test("two overlapping accepts of one report change apply it once; a swap moves b
   while ([0, 6].includes(weekday.getUTCDay())) weekday.setUTCDate(weekday.getUTCDate() + 1);
   const later = weekday.toISOString().slice(0, 10);
   const { data: idea } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "new_story", change: { date: later, title: "Race test", pillar: "build", format: "text", channels: ["linkedin"] }, proposal: "Race" }).select("id").single();
-  const results = await Promise.allSettled([decideAction(db, idea!.id, "accept", "a@test"), decideAction(db, idea!.id, "accept", "b@test")]);
-  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
-  const { count } = await db.from("gtm_content_items").select("id", { count: "exact", head: true }).like("id", "idea-race-test%");
+  const { data: rival, error } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "new_story", change: { date: later, title: "Other title", pillar: "build", format: "text", channels: ["linkedin"] }, proposal: "Other" }).select("id").single();
+  assert.equal(error, null);
+  const results = await Promise.allSettled([decideAction(db, idea!.id, "accept", "a@test"), decideAction(db, idea!.id, "accept", "b@test"), decideAction(db, rival!.id, "accept", "c@test")]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected", "rejected"]);
+  const { count } = await db.from("gtm_content_items").select("id", { count: "exact", head: true }).like("id", `idea-report-${later}-linkedin%`);
   assert.equal(count, 1, "one idea slot, never two");
 
   // Own rows: earlier tests in this file rewrite the fixture calendar.

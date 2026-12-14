@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowRight, CircleCheck, CircleDashed, Clock3 } from "lu
 import { Shell } from "@/components/shell";
 import { Eyebrow } from "@/components/brand";
 import { SocialMark } from "@/components/guide/social-mark";
-import { blockedReason } from "@/lib/reports/eligibility";
+import { blockedReason, proposedDates, reviewedSlot } from "@/lib/reports/eligibility";
 import { localDate } from "@/lib/reports/week";
 import { ChangeDecision } from "@/components/reports/change-decision";
 import { Card } from "@/components/ui/card";
@@ -21,7 +21,7 @@ type ReportRow = {
   headline: string | null; model: string | null; input: Pack; report: Report | null;
   guard: { dropped?: { section: string; reason: string }[]; cleaned?: unknown[] }; finished_at: string | null; errors: { error: string }[];
 };
-type Slot = { zernio_post_id: string | null; id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
+type Slot = { updated_at: string; zernio_post_id: string | null; id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
 
 const day = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
 const UNIT: Record<string, string> = { impressions: "impressions", reach: "accounts reached", views: "views" };
@@ -178,9 +178,9 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
   const { data: actionData } = await db.from("gtm_report_actions").select("*").eq("report_id", rep.id).order("position");
   const actions = (actionData ?? []) as ActionRow[];
   const ids = [...new Set(actions.flatMap((a) => [a.item_id, a.other_item_id]).filter(Boolean))] as string[];
-  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id").in("id", ids) : { data: [] };
-  const dates = actions.flatMap(a => a.type === "new_story" && a.change.date ? [a.change.date] : []);
-  const days = dates.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id").in("date", dates) : null;
+  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at").in("id", ids) : { data: [] };
+  const dates = proposedDates(actions);
+  const days = dates.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at").in("date", dates) : null;
   const items = new Map([...(slotData ?? []), ...(days?.data ?? [])].map((s: Slot) => [s.id, s]));
   const today = localDate(new Date());
   const blocked = (a: ActionRow) => a.type === "new_story" && days?.error ? "Could not verify the proposed day." : blockedReason(a, items, today);
@@ -283,7 +283,7 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
                     ))}
                     {a.rationale && <p className="mt-3 text-sm leading-relaxed text-ink-2">{a.rationale}</p>}
                     <EvidenceList ev={a.evidence} />
-                    <div className="mt-4"><ChangeDecision blocked={blocked(a)} id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
+                    <div className="mt-4"><ChangeDecision expected={reviewedSlot(items.get(a.item_id ?? ""))} blocked={blocked(a)} id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
                   </Card>
                 ))}
               </div>

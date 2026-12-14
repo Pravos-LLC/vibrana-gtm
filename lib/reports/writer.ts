@@ -31,7 +31,7 @@ Use only upcoming slots with status idea, drafted or approved and provider_linke
 When a useful change is blocked, propose a separate new_story on an open weekday after today in the next two weeks for that channel. Leave the existing slot and reserve untouched. Keep it an idea requiring review.
 - move: item_id (from pack.upcoming) to new_date (YYYY-MM-DD, after today).
 - change_format: only an idea or drafted item_id gets new_format (text, image, carousel, document, video).
-- new_story: an idea slot on an open weekday after today within the next two weeks with new_title, new_pillar, new_format, new_channels (linkedin, instagram, youtube), new_date, and signal_id when it comes from a signal in pack.signals.
+- new_story: an idea slot on an open weekday after today within the next two weeks with new_title, new_pillar, new_format, new_channels (exactly one of linkedin, instagram, youtube, free in pack.occupancy), new_date, and signal_id when it comes from a signal in pack.signals.
 Never propose approving, scheduling, publishing or deleting anything. At most five actions, the most useful first. Fewer is fine; none is fine when the data is too thin to justify a change. Unused fields are null (new_channels is an empty list).
 
 Writing: plain American English, short sentences, no hype, no em dashes, no fake warmth. Never use these words: ${BANNED.join(", ")}.

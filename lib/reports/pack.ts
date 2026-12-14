@@ -114,6 +114,7 @@ export type Pack = {
     medians: { by_hook: MedianCell[]; by_storyline: MedianCell[]; by_cta: MedianCell[] };
   } | null;
   mix: { pieces: number; items: number; carousels: number; by_pillar: Record<string, number>; with_cta: number };
+  occupancy?: SlotItem[];
   upcoming: SlotItem[]; reserve: SlotItem[];
   signals: { id: string; title: string; status: string; requested_format: string | null; lanes: string[]; score: number }[];
   conversations: { this_week: number; by_platform: Record<string, number> } | null;
@@ -263,6 +264,8 @@ export function buildPack(inp: PackInputs, wk: ReportWeek, now: Date): Pack {
     medians: { by_pillar: cells((p) => p.pillar), by_format: cells((p) => p.format), by_lens: hasLens ? cells((p) => p.lens) : [] },
     playbook: tagged.length ? playbookRead(posts, cells) : null,
     mix, upcoming, reserve,
+    occupancy: inp.items.filter(i => i.date > wk.today && i.date <= addDays(wk.today, 14)
+      && !["banked", "skipped"].includes(i.status)).map(slot),
     signals: inp.signals.map((s) => ({ id: s.id, title: s.brief?.headline ?? s.title, status: s.status, requested_format: s.requested_format, lanes: s.lanes, score: round1(s.score) })),
     conversations, manual: inp.manual, baseline: inp.baseline,
     facts: {}, gaps,
