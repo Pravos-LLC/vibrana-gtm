@@ -8,6 +8,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { CHANNELS, PHASE, PILLARS, type LeadingMetric, type PillarSlug } from "../guide/content";
 import { must } from "../db";
+import { readPages } from "../db-read";
 import { ageDays, engagements, isFinal, isMaturing, median, nativeReach, ownRate, savesAndSends, type PostMetrics } from "../analytics/metrics";
 import { addDays } from "../week";
 import { checkTags, tagsCurrent } from "../playbook/tag";
@@ -85,7 +86,7 @@ export type ChannelWeek = {
   zernio?: { week: ZernioWeek; prev: ZernioWeek | null };
 };
 export type MedianCell = { platform: string; key: string; n: number; thin: boolean; rate: number | null; engagements: number | null; leading: number | null };
-export type SlotItem = Pick<ItemRow, "id" | "date" | "time" | "pillar" | "format" | "channels" | "status" | "title"> & { lens?: string | null };
+export type SlotItem = Pick<ItemRow, "id" | "date" | "time" | "pillar" | "format" | "channels" | "status" | "title"> & { lens?: string | null; provider_linked?: boolean };
 
 export type Pack = {
   version: 1;
@@ -114,6 +115,7 @@ export type Pack = {
     medians: { by_hook: MedianCell[]; by_storyline: MedianCell[]; by_cta: MedianCell[] };
   } | null;
   mix: { pieces: number; items: number; carousels: number; by_pillar: Record<string, number>; with_cta: number };
+  occupancy?: SlotItem[];
   upcoming: SlotItem[]; reserve: SlotItem[];
   signals: { id: string; title: string; status: string; requested_format: string | null; lanes: string[]; score: number }[];
   conversations: { this_week: number; by_platform: Record<string, number> } | null;
@@ -240,7 +242,8 @@ export function buildPack(inp: PackInputs, wk: ReportWeek, now: Date): Pack {
     by_pillar: Object.fromEntries(PILLARS.map((p) => [p.slug, new Set(weekItems.filter((i) => i.pillar === p.slug).map(pieceOf)).size])),
     with_cta: new Set(weekItems.filter((i) => i.cta).map(pieceOf)).size,
   };
-  const slot = (i: ItemRow): SlotItem => ({ id: i.id, date: i.date, time: i.time, pillar: i.pillar, format: i.format, channels: i.channels, status: i.status, title: i.title, ...("lens" in i ? { lens: i.lens ?? null } : {}) });
+  const slot = (i: ItemRow): SlotItem => ({ provider_linked: i.zernio_post_id != null, id: i.id, date: i.date, time: i.time, pillar: i.pillar, format: i.format, channels: i.channels, status: i.status, title: i.title, ...("lens" in i ? { lens: i.lens ?? null } : {}) });
+  const lastTarget = [addDays(wk.to, 63), addDays(wk.today, 14)].sort()[1];
   const upcoming = inp.items.filter((i) => i.date >= wk.next.from && i.date <= wk.next.to && !["published", "skipped", "banked"].includes(i.status)).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)).map(slot);
   // The bank: pieces John set aside with no day (status banked, no seasons since 2026-11-02).
   const reserve = inp.items.filter((i) => i.status === "banked").sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)).slice(0, 20).map(slot);
@@ -263,6 +266,8 @@ export function buildPack(inp: PackInputs, wk: ReportWeek, now: Date): Pack {
     medians: { by_pillar: cells((p) => p.pillar), by_format: cells((p) => p.format), by_lens: hasLens ? cells((p) => p.lens) : [] },
     playbook: tagged.length ? playbookRead(posts, cells) : null,
     mix, upcoming, reserve,
+    occupancy: inp.items.filter(i => i.date > wk.today && i.date <= lastTarget
+      && !["banked", "skipped"].includes(i.status)).map(slot),
     signals: inp.signals.map((s) => ({ id: s.id, title: s.brief?.headline ?? s.title, status: s.status, requested_format: s.requested_format, lanes: s.lanes, score: round1(s.score) })),
     conversations, manual: inp.manual, baseline: inp.baseline,
     facts: {}, gaps,
@@ -377,7 +382,8 @@ export async function loadPackInputs(db: SupabaseClient, wk: ReportWeek, opts: {
   const [metrics, items, followers, signals] = await Promise.all([
     // `*`, not a column list: extras arrives with the 20261011 migration, and the pack must build before it too.
     db.from("gtm_post_metrics_latest").select("*").gte("published_at", `${cohortFrom}T00:00:00Z`),
-    db.from("gtm_content_items").select("*").order("date"),
+    readPages((from,to) => db.from("gtm_content_items").select("*", {count:"exact"})
+      .order("date").order("id").range(from,to), "content items"),
     db.from("gtm_channel_daily").select("account_id,platform,date,followers").gte("date", addDays(wk.prev.from, -7)).lte("date", wk.to).order("date"),
     db.from("gtm_signal_stories").select("id,title,status,requested_format,lanes,score,brief").or(`status.eq.queued,and(status.in.(new,saved),last_seen.gte.${addDays(wk.to, -7)}T00:00:00Z)`).order("score", { ascending: false }).limit(12),
   ]);
@@ -385,7 +391,7 @@ export async function loadPackInputs(db: SupabaseClient, wk: ReportWeek, opts: {
   // Tags that describe an older body are dropped here, while the body is still at hand: they describe copy that never went out.
   // Tags are hashed from each row's one text (lib/row-text.ts: the Story's copy until the row records what it sent).
   const { withRowText } = await import("../row-text-db");
-  const textRows = await withRowText(db, must(items, "content items") as (ItemRow & Record<string, unknown> & { body: string | null; story_id: string | null; story_assets: string[] | null; status: string; zernio_post_id: string | null })[]);
+  const textRows = await withRowText(db, items as (ItemRow & Record<string, unknown> & { body: string | null; story_id: string | null; story_assets: string[] | null; status: string; zernio_post_id: string | null })[]);
   const itemRows = textRows.map(({ body: _b, media: _m, approved_hash: _h, copy_path: _c, ...rest }) => {
     const row = rest as ItemRow;
     if (row.playbook_tags != null && !tagsCurrent(row.playbook_tags, (_b as string | null) ?? null)) row.playbook_tags = null;

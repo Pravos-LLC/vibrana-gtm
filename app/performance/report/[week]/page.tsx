@@ -4,6 +4,9 @@ import { AlertTriangle, ArrowRight, CircleCheck, CircleDashed, Clock3 } from "lu
 import { Shell } from "@/components/shell";
 import { Eyebrow } from "@/components/brand";
 import { SocialMark } from "@/components/guide/social-mark";
+import { blockedReason, proposedDates, reviewedSlot } from "@/lib/reports/eligibility";
+import { readPages } from "@/lib/db-read";
+import { localDate } from "@/lib/reports/week";
 import { ChangeDecision } from "@/components/reports/change-decision";
 import { Card } from "@/components/ui/card";
 import { sessionDb } from "@/lib/supabase/server";
@@ -19,7 +22,7 @@ type ReportRow = {
   headline: string | null; model: string | null; input: Pack; report: Report | null;
   guard: { dropped?: { section: string; reason: string }[]; cleaned?: unknown[] }; finished_at: string | null; errors: { error: string }[];
 };
-type Slot = { id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
+type Slot = { updated_at: string; zernio_post_id: string | null; id: string; title: string; date: string; time: string | null; format: string; status: string; pillar: string; channels: string[] };
 
 const day = (iso: string) => new Date(`${iso.slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
 const UNIT: Record<string, string> = { impressions: "impressions", reach: "accounts reached", views: "views" };
@@ -97,7 +100,7 @@ function SlotDiff({ a, items }: { a: ActionRow; items: Map<string, Slot> }) {
   if (a.type === "move" && s && a.change.date) return <>{row("date", `${s.title}, ${when(s)}`, `${s.title}, ${day(a.change.date)}${s.time ? ` ${s.time}` : ""}`)}</>;
   if ((a.type === "swap" || a.type === "replace") && s && o) return <>{row("slot", `${s.title}, ${when(s)}`, `${s.title}, ${when(o)}`)}{row("slot", `${o.title}, ${when(o)}`, `${o.title}, ${when(s)}`)}</>;
   if (a.type === "change_format" && s) return <>{row("format", `${s.title} as ${s.format}`, `${s.title} as ${a.change.format}`)}</>;
-  if (a.type === "new_story") return <>{row("slot", "Empty", `${a.change.title}, ${a.change.date ? day(a.change.date) : ""} · ${a.change.pillar} · ${a.change.format} · ${(a.change.channels ?? []).join(", ")} · idea`)}</>;
+  if (a.type === "new_story") return <>{row("slot", "Proposed idea", `${a.change.title}, ${a.change.date ? day(a.change.date) : ""} · ${a.change.pillar} · ${a.change.format} · ${(a.change.channels ?? []).join(", ")} · idea`)}</>;
   return <p className="text-xs text-ink-3">The calendar item this change names no longer exists.</p>;
 }
 
@@ -176,9 +179,17 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
   const { data: actionData } = await db.from("gtm_report_actions").select("*").eq("report_id", rep.id).order("position");
   const actions = (actionData ?? []) as ActionRow[];
   const ids = [...new Set(actions.flatMap((a) => [a.item_id, a.other_item_id]).filter(Boolean))] as string[];
-  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels").in("id", ids) : { data: [] };
-  const items = new Map(((slotData ?? []) as Slot[]).map((s) => [s.id, s]));
+  const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at").in("id", ids) : { data: [] };
+  const dates = proposedDates(actions);
+  const days = dates.length ? await readPages<Slot>((from,to) => db.from("gtm_content_items")
+    .select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at", {count:"exact"})
+    .in("date", dates).order("id").range(from,to), "proposed dates").catch(() => null) : [];
+  const items = new Map([...(slotData ?? []), ...(days ?? [])].map((s: Slot) => [s.id, s]));
+  const today = localDate(new Date());
+  const blocked = (a: ActionRow) => (a.type === "new_story" || a.type === "move") && !days
+    ? "Could not verify the proposed day." : blockedReason(a, items, today);
   const open = actions.filter((a) => a.status === "proposed").length;
+  const unavailable = actions.filter(a => a.status === "proposed" && blocked(a)).length;
   const dropped = rep.guard?.dropped?.length ?? 0;
 
   return (
@@ -191,7 +202,7 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
           <p className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-3">
             <span className="inline-flex items-center gap-1"><Clock3 className="size-3.5" aria-hidden />Written {rep.finished_at ? new Date(rep.finished_at).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }) : ""} by {rep.model}</span>
             <span>Every number checked against the cockpit's data{dropped ? `; ${dropped} unsupported ${dropped === 1 ? "claim" : "claims"} removed` : ""}.</span>
-            {open > 0 && <a href="#changes" className="font-medium text-blue-strong">{open} {open === 1 ? "change" : "changes"} to decide</a>}
+            {open > 0 && <a href="#changes" className="font-medium text-blue-strong">{open} {open === 1 ? "change" : "changes"} to decide{unavailable > 0 && ` (${unavailable} dismissal only)`}</a>}
           </p>
 
           <div className="mt-10">
@@ -276,7 +287,7 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
                     ))}
                     {a.rationale && <p className="mt-3 text-sm leading-relaxed text-ink-2">{a.rationale}</p>}
                     <EvidenceList ev={a.evidence} />
-                    <div className="mt-4"><ChangeDecision id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
+                    <div className="mt-4"><ChangeDecision expected={reviewedSlot(items.get(a.item_id ?? ""))} blocked={blocked(a)} id={a.id} status={a.status} decidedBy={a.decided_by} decidedAt={a.decided_at} /></div>
                   </Card>
                 ))}
               </div>

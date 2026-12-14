@@ -5,8 +5,9 @@
 // - every piece of evidence must name a real fact with its real value;
 // - an entry that breaks a rule is dropped whole (and listed in `dropped`), never repaired into a new claim;
 // - em and en dashes become commas or hyphens, and banned words (content/guide/voice.json) are struck out.
-// Proposed actions must be applicable: real upcoming or reserve items, a real date in range, a known
+// Proposed actions must be applicable: editable upcoming items, a real date in range, a known
 // format, channel and pillar. They never approve, schedule or publish anything.
+import { blockedReason, calendarDate } from "./eligibility";
 import { findBritishSpellings } from "../copy-guard";
 import { VOICE } from "../guide/content";
 import { addDays, isoWeek } from "../week";
@@ -140,7 +141,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
   const refs = new Map(pack.posts.map((p) => [p.ref, p]));
   const pillars = new Set(pack.pillars.map((p) => p.slug));
   const upcoming = new Set(pack.upcoming.map((u) => u.id));
-  const reserve = new Set(pack.reserve.map((r) => r.id));
+  const slots = new Map([...pack.upcoming, ...(pack.occupancy ?? [])].map((slot) => [slot.id, slot]));
   const signals = new Set(pack.signals.map((s) => s.id));
 
   // Prose names a post by what it is; a leftover ref ("P6") becomes its title and platform.
@@ -226,9 +227,10 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
     return [{ pillar: e.pillar, verdict: e.verdict, note, evidence }];
   });
 
-  const editable = (id: string | null) => !!id && (upcoming.has(id) || reserve.has(id));
+
   const lo = pack.week.today;
   const hi = addDays(pack.week.to, 63);
+  const proposedDays = new Set<string>();
   const actions = (raw.actions ?? []).flatMap((a, i) => {
     const proposal = clean("actions", a.proposal);
     const rationale = clean("actions", a.rationale);
@@ -238,18 +240,15 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
     const evidence = goodEvidence(a.evidence);
     if (!evidence.length) return no("no evidence that matches the pack");
     const date = a.new_date && ISO.test(a.new_date) ? a.new_date : null;
-    const dateOk = !!date && date >= lo && date <= hi;
+    const dateOk = !!date && calendarDate(date) && date >= lo && date <= hi;
     switch (a.type) {
       case "move":
         if (!upcoming.has(a.item_id ?? "")) return no(`move needs an upcoming item id (got ${a.item_id})`);
         if (!dateOk) return no(`move needs a new date from ${lo} to ${hi} (got ${a.new_date})`);
         break;
       case "swap":
-        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("swap needs two different upcoming or reserve item ids");
-        break;
       case "replace":
-        if (!upcoming.has(a.item_id ?? "") || !editable(a.other_item_id) || a.item_id === a.other_item_id) return no("replace needs an upcoming item and a reserve or upcoming replacement");
-        break;
+        return no("paired changes need review in the calendar");
       case "change_format":
         if (!upcoming.has(a.item_id ?? "")) return no(`change_format needs an upcoming item id (got ${a.item_id})`);
         if (!(SLOT_FORMATS as readonly string[]).includes(a.new_format ?? "")) return no(`unknown format ${a.new_format}`);
@@ -257,7 +256,7 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
       case "new_story":
         if (!a.new_title?.trim()) return no("new_story needs a working title");
         if (!pillars.has(a.new_pillar as never)) return no(`new_story needs a known pillar (got ${a.new_pillar})`);
-        if (!dateOk) return no(`new_story needs a date from ${lo} to ${hi} (got ${a.new_date})`);
+        if (!date || !calendarDate(date)) return no("new_story needs a valid date");
         if (!(SLOT_FORMATS as readonly string[]).includes(a.new_format ?? "")) return no(`unknown format ${a.new_format}`);
         if (!a.new_channels?.length || a.new_channels.some((c) => !SLOT_CHANNELS.includes(c))) return no(`new_story channels must be among ${SLOT_CHANNELS.join(", ")}`);
         if (a.signal_id && !signals.has(a.signal_id)) return no(`unknown signal ${a.signal_id}`);
@@ -266,8 +265,16 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
       default:
         return no(`unknown action type ${a.type}`);
     }
+    const reason = blockedReason({ ...a, change: { date: date ?? undefined, format: a.new_format ?? undefined, channels: a.new_channels } }, slots, lo);
+    if (reason) return no(reason);
+    if (a.type === "new_story" || a.type === "move") {
+      const channels = a.type === "move" ? slots.get(a.item_id!)!.channels : a.new_channels;
+      const days = channels.map(c => c + "/" + date);
+      if (days.some(key => proposedDays.has(key))) return no("another action already proposes this day and channel");
+      days.forEach(key => proposedDays.add(key));
+    }
     return [{
-      type: a.type, item_id: a.type === "new_story" ? null : a.item_id, other_item_id: a.type === "swap" || a.type === "replace" ? a.other_item_id : null,
+      type: a.type, item_id: a.type === "new_story" ? null : a.item_id, other_item_id: null,
       new_date: a.type === "move" || a.type === "new_story" ? date : null, new_format: a.type === "change_format" || a.type === "new_story" ? a.new_format : null,
       new_title: a.type === "new_story" ? clean("actions", a.new_title!) : null, new_pillar: a.type === "new_story" ? a.new_pillar : null,
       new_channels: a.type === "new_story" ? a.new_channels : [], signal_id: a.type === "new_story" ? a.signal_id : null,

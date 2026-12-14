@@ -90,11 +90,15 @@ test("two overlapping accepts of one report change apply it once; a swap moves b
   mock = installFetchMock([DB]);
   const { decideAction } = await import("../../lib/reports/actions.ts");
   const { FIXTURE_REPORT } = await import("../support/seed.ts");
-  const later = new Date(Date.now() + 9 * 86400_000).toISOString().slice(0, 10);
+  const weekday = new Date(Date.now() + 9 * 86400_000);
+  while ([0, 6].includes(weekday.getUTCDay())) weekday.setUTCDate(weekday.getUTCDate() + 1);
+  const later = weekday.toISOString().slice(0, 10);
   const { data: idea } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "new_story", change: { date: later, title: "Race test", pillar: "build", format: "text", channels: ["linkedin"] }, proposal: "Race" }).select("id").single();
-  const results = await Promise.allSettled([decideAction(db, idea!.id, "accept", "a@test"), decideAction(db, idea!.id, "accept", "b@test")]);
-  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
-  const { count } = await db.from("gtm_content_items").select("id", { count: "exact", head: true }).like("id", "idea-race-test%");
+  const { data: rival, error } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "new_story", change: { date: later, title: "Other title", pillar: "build", format: "text", channels: ["linkedin"] }, proposal: "Other" }).select("id").single();
+  assert.equal(error, null);
+  const results = await Promise.allSettled([decideAction(db, idea!.id, "accept", "a@test"), decideAction(db, idea!.id, "accept", "b@test"), decideAction(db, rival!.id, "accept", "c@test")]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected", "rejected"]);
+  const { count } = await db.from("gtm_content_items").select("id", { count: "exact", head: true }).like("id", `idea-report-${later}-linkedin%`);
   assert.equal(count, 1, "one idea slot, never two");
 
   // Own rows: earlier tests in this file rewrite the fixture calendar.
@@ -106,13 +110,19 @@ test("two overlapping accepts of one report change apply it once; a swap moves b
   ]);
   const before = Object.fromEntries(((await db.from("gtm_content_items").select("id,date,time").in("id", ["fx-upcoming-idea", "fx-later"])).data ?? []).map((r) => [r.id, r]));
   const { data: swap } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "swap", item_id: "fx-upcoming-idea", other_item_id: "fx-later", proposal: "Swap" }).select("id").single();
-  await decideAction(db, swap!.id, "accept", "a@test");
+  await assert.rejects(decideAction(db, swap!.id, "accept", "a@test"), /both slots/);
+  assert.equal((await db.from("gtm_report_actions").select("status").eq("id", swap!.id).single()).data!.status, "proposed");
+  // Keep the underlying atomic RPC contract covered separately from the report's stricter gate.
+  const rpc = await db.rpc("gtm_swap_slots", { p_a: "fx-upcoming-idea", p_b: "fx-later" });
+  assert.ifError(rpc.error);
+  assert.equal(rpc.data.length, 2);
   const after = Object.fromEntries(((await db.from("gtm_content_items").select("id,date,time").in("id", ["fx-upcoming-idea", "fx-later"])).data ?? []).map((r) => [r.id, r]));
   assert.deepEqual([after["fx-upcoming-idea"].date, after["fx-later"].date], [before["fx-later"].date, before["fx-upcoming-idea"].date]);
 
   // A swap with a published item fails as a whole: the action is released and nothing moved.
   const { data: bad } = await db.from("gtm_report_actions").insert({ report_id: FIXTURE_REPORT, type: "swap", item_id: "fx-upcoming-idea", other_item_id: "fx-published", proposal: "Bad swap" }).select("id").single();
-  await assert.rejects(decideAction(db, bad!.id, "accept", "a@test"), /published/);
+  await assert.rejects(decideAction(db, bad!.id, "accept", "a@test"), /both slots/);
+  assert.ok((await db.rpc("gtm_swap_slots", { p_a: "fx-upcoming-idea", p_b: "fx-published" })).error);
   assert.equal((await db.from("gtm_report_actions").select("status").eq("id", bad!.id).single()).data!.status, "proposed");
   assert.equal((await db.from("gtm_content_items").select("date").eq("id", "fx-upcoming-idea").single()).data!.date, after["fx-upcoming-idea"].date);
 });
@@ -190,4 +200,59 @@ test("red flag claim RPC (VIB-424 M1): ten concurrent claims for one post, exact
   assert.equal(results.filter((r) => r.data).length, 1);
   const { count } = await admin().from("gtm_red_flag_alerts").select("*", { count: "exact", head: true }).eq("post_key", key);
   assert.equal(count, 1);
+});
+
+test("report moves and new ideas contend for the same day and retain the losing proposal", async () => {
+  const db = admin();
+  mock = installFetchMock([DB]);
+  const { decideAction } = await import("../../lib/reports/actions.ts");
+  const { reviewedSlot } = await import("../../lib/reports/eligibility.ts");
+  const { FIXTURE_REPORT } = await import("../support/seed.ts");
+  const date = new Date(Date.now()+4*86400_000);
+  const occupied = await db.from("gtm_content_items").select("date");
+  assert.equal(occupied.error,null);
+  while ([0,6].includes(date.getUTCDay()) || occupied.data!.some(s=>s.date===date.toISOString().slice(0,10)))
+    date.setUTCDate(date.getUTCDate()+1);
+  const dest = date.toISOString().slice(0,10);
+  const source = item("fx-report-move",{date:new Date(Date.now()+12*86400_000).toISOString().slice(0,10),status:"drafted"});
+  const inserted = await db.from("gtm_content_items").insert({...source,urls:{}}).select("*").single();
+  assert.equal(inserted.error,null);
+  const changes = await db.from("gtm_report_actions").insert([
+    {report_id:FIXTURE_REPORT,type:"move",item_id:source.id,change:{date:dest},proposal:"Move"},
+    {report_id:FIXTURE_REPORT,type:"new_story",item_id:null,change:{date:dest,title:"Other",pillar:"proof",format:"text",channels:["linkedin"]},proposal:"New"}
+  ]).select("*");
+  assert.equal(changes.error,null);
+  const results = await Promise.allSettled(changes.data!.map(a=>decideAction(db,a.id,"accept","owner",reviewedSlot(inserted.data))));
+  assert.deepEqual(results.map(r=>r.status).sort(),["fulfilled","rejected"]);
+  const states = await db.from("gtm_report_actions").select("status").in("id",changes.data!.map(a=>a.id));
+  assert.deepEqual(states.data?.map(a=>a.status).sort(),["accepted","proposed"]);
+  const onDay = await db.from("gtm_content_items").select("id,channels,status").eq("date",dest);
+  assert.equal(onDay.data?.filter(s=>s.channels.includes("linkedin") && !["banked","skipped"].includes(s.status)).length,1);
+});
+
+test("editing the title between the slot read and write fails the revision check", async () => {
+  const db = admin();
+  mock = installFetchMock([DB]);
+  const { applyAction } = await import("../../lib/reports/actions.ts");
+  const { reviewedSlot } = await import("../../lib/reports/eligibility.ts");
+  const source = item("fx-report-revision",{date:"2030-10-11",status:"drafted"});
+  const {data: row,error} = await db.from("gtm_content_items").insert({...source,urls:{}}).select("*").single();
+  assert.equal(error,null);
+  const raced = { from(table: string) {
+    const query = db.from(table);
+    return { select: (...args: Parameters<typeof query.select>)=>query.select(...args),
+      update: (patch: Record<string,unknown>)=>{
+        const edit = query.update(patch);
+        const select = edit.select.bind(edit);
+        return Object.assign(edit,{select:async (cols:string)=>{
+          const changed = await db.from(table).update({title:"Later edit",updated_at:new Date().toISOString()}).eq("id",source.id);
+          assert.equal(changed.error,null);
+          return select(cols);
+        }});
+      }
+    };
+  }};
+  await assert.rejects(applyAction(raced as never,{type:"change_format",item_id:source.id,change:{format:"video"}} as never, "2030-10-10",reviewedSlot(row)), /changed during review/);
+  const current = await db.from("gtm_content_items").select("title,format").eq("id",source.id).single();
+  assert.deepEqual(current.data,{title:"Later edit",format:source.format});
 });
