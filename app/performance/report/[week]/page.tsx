@@ -5,6 +5,7 @@ import { Shell } from "@/components/shell";
 import { Eyebrow } from "@/components/brand";
 import { SocialMark } from "@/components/guide/social-mark";
 import { blockedReason, proposedDates, reviewedSlot } from "@/lib/reports/eligibility";
+import { readPages } from "@/lib/db-read";
 import { localDate } from "@/lib/reports/week";
 import { ChangeDecision } from "@/components/reports/change-decision";
 import { Card } from "@/components/ui/card";
@@ -180,10 +181,13 @@ export default async function WeeklyReportPage({ params }: { params: Promise<{ w
   const ids = [...new Set(actions.flatMap((a) => [a.item_id, a.other_item_id]).filter(Boolean))] as string[];
   const { data: slotData } = ids.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at").in("id", ids) : { data: [] };
   const dates = proposedDates(actions);
-  const days = dates.length ? await db.from("gtm_content_items").select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at").in("date", dates) : null;
-  const items = new Map([...(slotData ?? []), ...(days?.data ?? [])].map((s: Slot) => [s.id, s]));
+  const days = dates.length ? await readPages<Slot>((from,to) => db.from("gtm_content_items")
+    .select("id,title,date,time,format,status,pillar,channels,zernio_post_id,updated_at", {count:"exact"})
+    .in("date", dates).order("id").range(from,to), "proposed dates").catch(() => null) : [];
+  const items = new Map([...(slotData ?? []), ...(days ?? [])].map((s: Slot) => [s.id, s]));
   const today = localDate(new Date());
-  const blocked = (a: ActionRow) => a.type === "new_story" && days?.error ? "Could not verify the proposed day." : blockedReason(a, items, today);
+  const blocked = (a: ActionRow) => (a.type === "new_story" || a.type === "move") && !days
+    ? "Could not verify the proposed day." : blockedReason(a, items, today);
   const open = actions.filter((a) => a.status === "proposed").length;
   const unavailable = actions.filter(a => a.status === "proposed" && blocked(a)).length;
   const dropped = rep.guard?.dropped?.length ?? 0;

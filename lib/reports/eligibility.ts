@@ -18,7 +18,7 @@ export function calendarDate(value: string) {
 }
 
 export function proposedDates(actions: { type: string; status: string; change: {date?: string} }[]) {
-  return [...new Set(actions.flatMap(a => a.status === "proposed" && a.type === "new_story"
+  return [...new Set(actions.flatMap(a => a.status === "proposed" && (a.type === "new_story" || a.type === "move")
     && a.change.date && calendarDate(a.change.date) ? [a.change.date] : []))];
 }
 
@@ -55,6 +55,12 @@ export function blockedReason(a: Proposal, items: ReadonlyMap<string, Slot>, tod
     if (slot.status === "approved") return "Edit this approved item in the calendar to return it to draft.";
     if (!format || format === slot.format) return "Choose a different format.";
   }
-  if (a.type === "move" && slot.date === date) return "Choose a different date.";
+  if (a.type === "move") {
+    if (slot.date === date) return "Choose a different date.";
+    for (const item of items.values()) {
+      if (item.date === date && !["skipped", "banked"].includes(item.status)
+        && item.channels.some(channel => slot.channels.includes(channel))) return "This channel already has a slot on that date.";
+    }
+  }
   return null;
 }

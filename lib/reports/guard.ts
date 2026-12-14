@@ -267,9 +267,10 @@ export function checkReport(raw: Report, pack: Pack): GuardResult {
     }
     const reason = blockedReason({ ...a, change: { date: date ?? undefined, format: a.new_format ?? undefined, channels: a.new_channels } }, slots, lo);
     if (reason) return no(reason);
-    if (a.type === "new_story") {
-      const days = a.new_channels.map(c => c + "/" + date);
-      if (days.some(key => proposedDays.has(key))) return no("another idea already proposes this day and channel");
+    if (a.type === "new_story" || a.type === "move") {
+      const channels = a.type === "move" ? slots.get(a.item_id!)!.channels : a.new_channels;
+      const days = channels.map(c => c + "/" + date);
+      if (days.some(key => proposedDays.has(key))) return no("another action already proposes this day and channel");
       days.forEach(key => proposedDays.add(key));
     }
     return [{

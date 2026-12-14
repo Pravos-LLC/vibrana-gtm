@@ -7,6 +7,7 @@ import { validateRow } from "../calendar-db";
 import { blockedReason, calendarDate, reviewedSlot } from "./eligibility";
 import { weekOfDate } from "../calendar";
 import { must } from "../db";
+import { readPages } from "../db-read";
 import type { ActionType } from "./guard";
 import { localDate } from "./week";
 
@@ -34,14 +35,33 @@ async function editSlot(db: SupabaseClient, slot: Slot, patch: { date?: string; 
 
 /** Applies one accepted action. Returns the before and after of every row it touched. */
 export async function applyAction(db: SupabaseClient, a: ActionRow, today = localDate(new Date()), expected?: string | null) {
+  // Use the cockpit's existing database lease for both ways to occupy a day. This
+  // serializes report decisions, not edits made outside the reports feature.
+  const day = a.change.date;
+  if ((a.type !== "new_story" && a.type !== "move") || !day || !calendarDate(day))
+    return applyChecked(db, a, today, expected, Infinity);
+  const lock = { p_job: `report.day.${day}`, p_holder: crypto.randomUUID() };
+  const deadline = Date.now() + 60_000;
+  const lease = await db.rpc("gtm_take_lease", { ...lock, p_seconds: 300 });
+  if (lease.error || lease.data !== true) throw new Error("Could not reserve this day. Refresh the calendar.");
+  try {
+    return await applyChecked(db, a, today, expected, deadline);
+  } finally {
+    // A release outage must not turn a completed edit back into an open proposal. The lease expires.
+    try { await db.rpc("gtm_release_lease", lock); } catch { /* expires automatically */ }
+  }
+}
+
+async function applyChecked(db: SupabaseClient, a: ActionRow, today: string, expected: string | null | undefined, deadline: number) {
   const ids = [a.item_id, a.other_item_id].filter(Boolean) as string[];
   const rows = ids.length ? must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels,updated_at").in("id", ids), "items") as Slot[] : [];
   const day = a.change.date;
-  if (a.type === "new_story" && day && calendarDate(day)) {
-    // One snapshot for occupancy and previously allocated IDs, including moved or skipped rows.
-    rows.push(...must(await db.from("gtm_content_items").select("id,date,time,format,status,zernio_post_id,title,pillar,channels,updated_at")
-      .or(`date.eq.${day},id.like.idea-report-${day}-*`), "check proposed day") as Slot[]);
+  if ((a.type === "move" || a.type === "new_story") && day && calendarDate(day)) {
+    rows.push(...await readPages<Slot>((from,to) => db.from("gtm_content_items")
+      .select("id,date,time,format,status,zernio_post_id,title,pillar,channels,updated_at", {count:"exact"})
+      .or(`date.eq.${day},id.like.idea-report-${day}-*`).order("id").range(from,to), "check proposed day"));
   }
+  if (Date.now() >= deadline) throw new Error("The calendar read timed out. Refresh the calendar.");
   const items = new Map(rows.map((slot) => [slot.id, slot]));
   const reason = blockedReason(a, items, today);
   if (reason) throw new Error(reason);
@@ -66,7 +86,7 @@ export async function applyAction(db: SupabaseClient, a: ActionRow, today = loca
     case "new_story": {
       // Contenders with different titles pick the same first free primary key. Never retry
       // a collision here. The loser must recheck the day on a fresh review.
-      const base = `idea-report-${date}-${a.change.channels![0]}`;
+      const base = `idea-report-${date}-${a.change.channels![0]}-slot`;
       let id = base;
       for (let n = 2; items.has(id); n++) id = `${base}-${n}`;
       const row = {

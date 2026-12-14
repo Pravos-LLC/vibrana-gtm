@@ -26,7 +26,10 @@ import type { ReportWeek } from "../lib/reports/week.ts";
 
 const REST = "https://db.test/rest/v1/";
 let mock: ReturnType<typeof installFetchMock> | null = null;
-const use = (routes: Route[]) => (mock = installFetchMock(routes));
+const use = (routes: Route[]) => (mock = installFetchMock([...routes,
+  {method:"POST", url:REST+"rpc/gtm_take_lease", json:true},
+  {method:"POST", url:REST+"rpc/gtm_release_lease", status:204},
+]));
 afterEach(() => { mock?.restore(); mock = null; });
 const body = (b: string | null) => JSON.parse(b ?? "null");
 
@@ -281,7 +284,7 @@ test("actionRows: the structured change is stored for John to accept, nothing el
 const ACTION = { id: "act-1", report_id: "r1", position: 0, item_id: "top-7-linkedin", other_item_id: null, proposal: "p", rationale: "r", evidence: [], status: "proposed", applied: null, decided_by: null, decided_at: null };
 
 const MOVE = { ...ACTION, type: "move", change: { date: "2030-10-16" }, status: "accepted", decided_by: "user-f538cb95fc21@example.com", decided_at: "2030-10-11T01:00:00Z" };
-const APPROVED_ITEM = { id: "top-7-linkedin", date: "2030-10-14", time: "08:30", format: "document", status: "approved", zernio_post_id: null, title: "T", pillar: "lists", channels: ["linkedin"] };
+const APPROVED_ITEM = { updated_at: "2026-10-11T00:00:00.123Z", id: "top-7-linkedin", date: "2030-10-14", time: "08:30", format: "document", status: "approved", zernio_post_id: null, title: "T", pillar: "lists", channels: ["linkedin"] };
 
 test("accept claims the change first, then moves the date (and week); nothing is approved or scheduled", async () => {
   const m = use([
@@ -343,7 +346,7 @@ test("report swaps require calendar review and a new_story adds only an idea slo
   assert.ok(m.calls.every(c => c.method === "GET"), "no changes to either slot");
   const added = await applyAction(adminDb(), { ...ACTION, item_id: null, type: "new_story", change: { date: "2030-10-21", title: "Grid strain", pillar: "perspective", format: "text", channels: ["linkedin"] } } as never, "2030-10-11");
   const insert = body(m.calls.find((c) => c.method === "POST" && c.url.includes("gtm_content_items"))!.body);
-  assert.equal(insert.id, "idea-report-2030-10-21-linkedin", "the primary key covers the date and channel");
+  assert.equal(insert.id, "idea-report-2030-10-21-linkedin-slot", "the primary key covers the date and channel");
   assert.equal(insert.status, "idea");
   assert.equal((added!.after[0] as { status?: string }).status, "idea");
 });
@@ -484,6 +487,7 @@ for (const time of [null, "08:30"]) test(`a scheduler claim racing an edit at ${
   assert.equal(where.get("zernio_post_id"), "is.null");
   assert.equal(where.get("time"), time ? "eq." + time : "is.null");
   assert.equal(where.get("status"), "eq.approved");
+  assert.equal(where.get("updated_at"), "eq."+APPROVED_ITEM.updated_at);
   assert.equal(body(patches[2].body).status, "proposed");
 });
 
@@ -495,7 +499,7 @@ test("new ideas respect channel occupancy, weekdays and horizon both in reports 
   assert.deepEqual(report.actions.map(a => a.new_date), ["2026-10-19"]);
   const m = use([{ method: "GET", url: REST + "gtm_content_items", json: [{ ...APPROVED_ITEM, date: "2026-10-19" }] }]);
   await assert.rejects(applyAction(adminDb(), { ...ACTION, ...actionRows("r1", report)[0] } as never, WK.today), /already has a slot/);
-  assert.equal(m.calls.length, 1);
+  assert.equal(m.calls.filter(c => c.method === "GET").length, 1);
 });
 
 test("dismissed and malformed proposals never poison a proposed date lookup", () => {
@@ -526,4 +530,50 @@ test("the occupancy window follows today even outside the report's upcoming wind
     assert.equal(report.actions.length,0);
     assert.match(JSON.stringify(dropped), /already has a slot/);
   }
+});
+
+test("one proposed destination per channel across moves and new ideas", () => {
+  const idea = action({type:"new_story", item_id:null, new_title:"Test", new_channels:["linkedin"], new_pillar:"proof", new_format:"text"});
+  for (const actions of [[action({}),idea], [idea,action({})]]) {
+    const {report} = checkReport({...EMPTY, actions}, buildPack(INPUTS(),WK,NOW));
+    assert.deepEqual(report.actions.map(a=>a.type),[actions[0].type]);
+  }
+});
+
+test("an unavailable day lease releases the action without a calendar mutation", async () => {
+  const m = use([
+    {method:"POST",url:REST+"rpc/gtm_take_lease",json:false},
+    {method:"PATCH",url:REST+"gtm_report_actions",json:[MOVE]},
+  ]);
+  await assert.rejects(decideAction(adminDb(),"act-1","accept","owner",reviewedSlot(APPROVED_ITEM)), /reserve this day/);
+  assert.ok(!m.calls.some(c=>c.url.includes("gtm_content_items")));
+  assert.equal(body(m.calls.at(-1)!.body).status, "proposed");
+});
+
+test("unrelated same-day ideas stay separate in lint, reporting and scheduling", async () => {
+  const {piecesByDay} = await import("../lib/rhythm.ts");
+  const {planSlots} = await import("../lib/auto-schedule.ts");
+  const m = use([{method:"GET",url:REST+"gtm_content_items",json:[]},{method:"POST",url:REST+"gtm_content_items",status:201}]);
+  const date = "2026-10-07";
+  for (const channel of ["linkedin","instagram"]) {
+    await applyAction(adminDb(), {...ACTION,item_id:null,type:"new_story",change:{date,title:channel,pillar:"proof",format:"video",channels:[channel]}} as never,"2026-10-01");
+  }
+  const ready = m.calls.filter(c=>c.url.includes("gtm_content_items") && c.method==="POST").map(c=>({...body(c.body),storyId:null,status:"approved"}));
+  assert.equal(piecesByDay(ready).length,2);
+  const items = ready.map(row=>({...row,status:"published",published_at:"2026-10-07T01:00:00Z"}));
+  assert.equal(buildPack({...INPUTS(),items},WK,NOW).mix.pieces,2);
+  const taken = {...ready[0],id:"unrelated",status:"scheduled"};
+  const result = planSlots({items:[...ready,taken], ready, now:new Date("2026-10-05T00:00:00Z"), timeZone:"Asia/Makassar"});
+  assert.equal(result.slotted.find(s=>s.channel==="instagram")?.date,date, JSON.stringify(result));
+  assert.ok(!result.slotted.some(s=>s.channel==="linkedin" && s.date===date));
+});
+
+test("the report paginates the calendar through the final future booking", async () => {
+  const {loadPackInputs} = await import("../lib/reports/pack.ts");
+  const rows = Array.from({length:500},(_,i)=>item({id:"old-"+i,date:"2026-01-01",status:"skipped"}));
+  rows.push(item({id:"last",date:"2026-10-16",status:"scheduled"}));
+  const m=use([{method:"GET",url:REST+"gtm_content_items",json:rows}, ...READS]);
+  const pack = buildPack(await loadPackInputs(adminDb(),WK,{live:false}),WK,NOW);
+  assert.ok(pack.occupancy?.some(s=>s.id==="last"));
+  assert.ok(m.calls.some(c=>c.url.includes("gtm_content_items") && c.url.includes("offset=500")));
 });
